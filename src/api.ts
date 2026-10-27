@@ -25,11 +25,12 @@ export function parseCommit(raw: unknown): Message {
   if (!isRecord(raw)) throw new ApiError("Unexpected commit in the API response.");
 
   const { id, short_hash, parent_id, body, html_url, created_at, images, author } = raw;
+  // dev-null.sh renamed the author's `username` to `handle`; older responses still say `username`.
+  const handle = isRecord(author) ? author["handle"] ?? author["username"] : undefined;
 
   if (
     typeof id !== "string" || typeof short_hash !== "string" || typeof body !== "string" ||
-    typeof html_url !== "string" || typeof created_at !== "string" || !isRecord(author) ||
-    typeof author["username"] !== "string"
+    typeof html_url !== "string" || typeof created_at !== "string" || typeof handle !== "string"
   ) {
     throw new ApiError("Unexpected commit in the API response.");
   }
@@ -38,7 +39,7 @@ export function parseCommit(raw: unknown): Message {
     id,
     shortHash: short_hash,
     parentId: typeof parent_id === "string" ? parent_id : null,
-    author: author["username"],
+    author: handle,
     body,
     images: Array.isArray(images)
       ? images.flatMap((image) =>

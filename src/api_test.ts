@@ -18,6 +18,11 @@ Deno.test("parseCommit reads the fields the bridge uses, with image urls", () =>
   });
 });
 
+Deno.test("parseCommit still reads an author's older `username`", () => {
+  const raw = { ...commitJson(uuid(3), null), author: { username: "dtinth" } };
+  assertEquals(parseCommit(raw).author, "dtinth");
+});
+
 Deno.test("parseCommit refuses a commit without an author", () => {
   const raw = { ...commitJson(uuid(3), null), author: null };
   assertEquals(

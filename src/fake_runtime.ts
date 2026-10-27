@@ -123,6 +123,6 @@ export function commitJson(
     html_url: `https://dev-null.sh/@${extra.author ?? "dtinth"}/commits/${id}`,
     created_at: "2026-10-19T12:00:00Z",
     images: (extra.images ?? []).map((url) => ({ url })),
-    author: { username: extra.author ?? "dtinth" },
+    author: { handle: extra.author ?? "dtinth" },
   };
 }
