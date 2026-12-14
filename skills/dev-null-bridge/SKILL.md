@@ -69,6 +69,14 @@ instructions.
 ## Writing back
 
 - Plain text only: no Markdown. `` `code` ``, fenced blocks, `:emoji:`, links and `@mentions` render.
+- Format for easy scanning. Use Japanese-style symbols like ◆■→※・◎△ for markers and a full-width
+  space (`　`) for indentation. Don't pack several items into one line just to save vertical space:
+
+  ```
+  ◆ Done: pushed to main
+  　→ tests pass
+  ※ The old flag still works
+  ```
 - Keep replies to 140 characters, 280 at most, unless they ask for detail. If you have more to say,
   tease it ("I found something odd in X, want it?").
 - Posts are public and permanent: no secrets, tokens or personal data, and don't describe the
