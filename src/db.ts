@@ -9,11 +9,13 @@
  *   own id is in its set; the poller adds each new message whose parent is in the set, and `reply`
  *   adds the commit it posts. A watch is therefore a filter over what is stored: watching a commit
  *   adds the whole known tree under it.
+ * - `outgoing`: the commits still to be forwarded (see `forward.ts`), added in the transaction that
+ *   stores the commit, so none is lost. Empty unless forwarding is on.
  * - `tokens`: the machines allowed to use the API, by the SHA-256 of their token (never the token).
  * - `logins`: `devnull-bridge login` requests waiting for a person to approve them in the browser.
  */
 import { DatabaseSync } from "node:sqlite";
-import type { Message } from "./types.ts";
+import type { Message, StoredCommit } from "./types.ts";
 
 export type Db = DatabaseSync;
 
@@ -35,7 +37,8 @@ CREATE TABLE IF NOT EXISTS posts (
   subscriber TEXT NOT NULL,
   created_at TEXT NOT NULL,
   body TEXT,
-  html_url TEXT
+  html_url TEXT,
+  images TEXT
 );
 CREATE INDEX IF NOT EXISTS posts_parent ON posts (parent_id);
 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -54,6 +57,9 @@ CREATE TABLE IF NOT EXISTS roots (
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS outgoing (
+  commit_id TEXT PRIMARY KEY
 );
 CREATE TABLE IF NOT EXISTS tokens (
   id TEXT PRIMARY KEY,
@@ -76,12 +82,15 @@ CREATE VIEW IF NOT EXISTS edges AS
   SELECT id, parent_id FROM posts;
 `;
 
+/** The columns of `posts` that a database made by an older version may lack. */
+const LATER_POST_COLUMNS = ["body TEXT", "html_url TEXT", "images TEXT"];
+
 export function openDbAt(path: string): Db {
   const db = new DatabaseSync(path);
   if (path !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA busy_timeout = 5000");
   db.exec(SCHEMA);
-  addMissingColumns(db, "posts", ["body TEXT", "html_url TEXT"]);
+  addMissingColumns(db, "posts", LATER_POST_COLUMNS);
   return db;
 }
 
@@ -138,6 +147,7 @@ export function ingest(db: Db, messages: Message[]): number {
       if (Number(result.changes) === 0) continue;
       added++;
       if (message.parentId !== null) propagate.run(message.id, message.parentId);
+      queueForward(db, message.id);
     }
   });
   return added;
@@ -181,11 +191,13 @@ export function recordPost(
     createdAt: string;
     body?: string;
     htmlUrl?: string;
+    /** Left out when the post has images whose addresses are not known. */
+    images?: string[];
   },
 ): void {
   inTransaction(db, () => {
     db.prepare(
-      "INSERT OR IGNORE INTO posts (id, parent_id, subscriber, created_at, body, html_url) VALUES (?, ?, ?, ?, ?, ?)",
+      "INSERT OR IGNORE INTO posts (id, parent_id, subscriber, created_at, body, html_url, images) VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
       .run(
         post.id,
@@ -194,12 +206,29 @@ export function recordPost(
         post.createdAt,
         post.body ?? null,
         post.htmlUrl ?? null,
+        post.images === undefined ? null : JSON.stringify(post.images),
       );
     db.prepare(
       "INSERT OR IGNORE INTO subscriptions (subscriber, commit_id) SELECT subscriber, ? FROM subscriptions WHERE commit_id = ?",
     ).run(post.id, post.parentId);
     addTree(db, post.subscriber, post.id);
+    queueForward(db, post.id);
   });
+}
+
+/** The agent's post under a commit with this text, made since a time, or null. */
+export function findPost(
+  db: Db,
+  post: { parentId: string; body: string; since: Date },
+): { id: string; htmlUrl: string | null; createdAt: string } | null {
+  const row = db.prepare(
+    "SELECT id, html_url, created_at FROM posts WHERE parent_id = ? AND body = ? AND created_at >= ? ORDER BY id LIMIT 1",
+  ).get(post.parentId, post.body, post.since.toISOString());
+  return row === undefined ? null : {
+    id: String(row["id"]),
+    htmlUrl: row["html_url"] === null ? null : String(row["html_url"]),
+    createdAt: String(row["created_at"]),
+  };
 }
 
 /** Agent posts recorded without their text (before `reply` kept it), oldest first. */
@@ -208,8 +237,96 @@ export function postsMissingText(db: Db): string[] {
     .map((row) => String(row["id"]));
 }
 
-export function fillPost(db: Db, id: string, body: string, htmlUrl: string): void {
-  db.prepare("UPDATE posts SET body = ?, html_url = ? WHERE id = ?").run(body, htmlUrl, id);
+export function fillPost(db: Db, id: string, commit: Message): void {
+  db.prepare("UPDATE posts SET body = ?, html_url = ?, images = ? WHERE id = ?")
+    .run(commit.body, commit.htmlUrl, JSON.stringify(commit.images), id);
+}
+
+/** Every stored commit in one shape: replies by the allowed authors, and agents' posts. */
+const COMMITS = `commits AS (
+  SELECT id, parent_id, author, body, images, html_url, created_at, NULL AS posted_by
+    FROM messages WHERE id NOT IN (SELECT id FROM posts)
+  UNION ALL
+  SELECT id, parent_id, NULL, body, images, html_url, created_at, subscriber FROM posts
+)`;
+
+function toStoredCommit(row: Record<string, unknown>): StoredCommit {
+  const text = (key: string) => (row[key] === null ? null : String(row[key]));
+  return {
+    id: String(row["id"]),
+    parentId: text("parent_id"),
+    author: text("author"),
+    body: text("body"),
+    images: row["images"] === null ? null : JSON.parse(String(row["images"])) as string[],
+    htmlUrl: text("html_url"),
+    createdAt: String(row["created_at"]),
+    postedBy: text("posted_by"),
+  };
+}
+
+/** One stored commit, or null when neither the poller nor `reply` has stored it. */
+export function readCommit(db: Db, id: string): StoredCommit | null {
+  const row = db.prepare(`WITH ${COMMITS} SELECT * FROM commits WHERE id = ?`).get(id);
+  return row === undefined ? null : toStoredCommit(row);
+}
+
+/** Everything stored under a commit, whoever follows it, in id (time) order. */
+export function readReplies(db: Db, rootId: string): StoredCommit[] {
+  return db.prepare(
+    `WITH RECURSIVE ${COMMITS}, tree(id) AS (
+       SELECT ? UNION SELECT e.id FROM edges e JOIN tree t ON e.parent_id = t.id
+     )
+     SELECT * FROM commits WHERE id IN (SELECT id FROM tree) AND id <> ? ORDER BY id`,
+  ).all(rootId, rootId).map(toStoredCommit);
+}
+
+/** The commits above one, as far up as is known, the topmost first. */
+export function readAncestors(db: Db, id: string): string[] {
+  return db.prepare(
+    `WITH RECURSIVE up(id, height) AS (
+       SELECT parent_id, 1 FROM edges WHERE id = ?
+       UNION ALL
+       -- The limit only matters for an imported file whose replies go in a circle.
+       SELECT e.parent_id, u.height + 1 FROM edges e JOIN up u ON e.id = u.id WHERE u.height < 5000
+     )
+     SELECT id FROM up ORDER BY height DESC`,
+  ).all(id).map((row) => String(row["id"]));
+}
+
+/**
+ * Turns forwarding on, from the next commit stored on. What came before is left out: a service that
+ * wants it reads the thread. Does nothing when it is on already.
+ */
+export function startForwarding(db: Db): void {
+  setMeta(db, "forwarding", "on");
+}
+
+/** Turns forwarding off and drops what still waited, so nothing old goes out when it is on again. */
+export function stopForwarding(db: Db): void {
+  inTransaction(db, () => {
+    db.exec("DELETE FROM meta WHERE key = 'forwarding'");
+    db.exec("DELETE FROM outgoing");
+  });
+}
+
+function queueForward(db: Db, commitId: string): void {
+  db.prepare(
+    "INSERT OR IGNORE INTO outgoing (commit_id) SELECT ? WHERE EXISTS (SELECT 1 FROM meta WHERE key = 'forwarding')",
+  ).run(commitId);
+}
+
+/** The oldest commit still to be forwarded, or null. */
+export function nextOutgoing(db: Db): string | null {
+  const row = db.prepare("SELECT commit_id FROM outgoing ORDER BY commit_id LIMIT 1").get();
+  return row === undefined ? null : String(row["commit_id"]);
+}
+
+export function removeOutgoing(db: Db, commitId: string): void {
+  db.prepare("DELETE FROM outgoing WHERE commit_id = ?").run(commitId);
+}
+
+export function countOutgoing(db: Db): number {
+  return Number(db.prepare("SELECT COUNT(*) AS n FROM outgoing").get()?.["n"] ?? 0);
 }
 
 function countSubscriptions(db: Db, subscriber: string): number {
@@ -528,7 +645,7 @@ export function importData(db: Db, bytes: Uint8Array): Record<string, number> {
   try {
     // An older bridge's file: bring it up to this schema first.
     source.exec(SCHEMA);
-    addMissingColumns(source, "posts", ["body TEXT", "html_url TEXT"]);
+    addMissingColumns(source, "posts", LATER_POST_COLUMNS);
     return inTransaction(db, () => copyData(source, db));
   } catch (error) {
     // A file whose tables do not fit (the transaction rolled back): say why, briefly.

@@ -413,5 +413,14 @@ async function status(rt: Runtime): Promise<number> {
   rt.stdout(`messages stored: ${body["messages"]}\n`);
   rt.stdout(`poller heartbeat: ${poller["heartbeat"] ?? "never"}\n`);
   rt.stdout(`poller: ${warning === null ? "running" : `DOWN, ${warning}`}\n`);
+  const forwarding = body["forwarding"] as Json | null | undefined;
+  if (forwarding) {
+    const problem = forwarding["problem"];
+    rt.stdout(
+      `forwarding: ${typeof problem === "string" ? `STUCK, ${problem}` : "working"} (${
+        forwarding["waiting"]
+      } waiting)\n`,
+    );
+  }
   return warning === null ? 0 : 1;
 }
