@@ -9,9 +9,12 @@
 
 const encoder = new TextEncoder();
 
+function hex(bytes: Uint8Array): string {
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export async function sha256Hex(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(text));
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text))));
 }
 
 /** The bearer token in a request, or null. */
@@ -36,7 +39,7 @@ function base64url(bytes: Uint8Array): string {
     .replace(/=+$/, "");
 }
 
-async function hmac(secret: string, text: string): Promise<string> {
+async function hmac(secret: string, text: string): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey(
     "raw",
     encoder.encode(secret),
@@ -44,7 +47,12 @@ async function hmac(secret: string, text: string): Promise<string> {
     false,
     ["sign"],
   );
-  return base64url(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(text))));
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(text)));
+}
+
+/** An `X-Hub-Signature-256` for a request body, made the way GitHub signs its webhooks. */
+export async function signWebhookBody(secret: string, body: string): Promise<string> {
+  return `sha256=${hex(await hmac(secret, body))}`;
 }
 
 /** How long a browser session lasts. */
@@ -53,7 +61,7 @@ export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
 /** A cookie value naming `login` until `expiresAt`, signed with the server's secret. */
 export async function signSession(login: string, expiresAt: Date, secret: string): Promise<string> {
   const payload = `${encodeURIComponent(login)}.${Math.floor(expiresAt.getTime() / 1000)}`;
-  return `${payload}.${await hmac(secret, payload)}`;
+  return `${payload}.${base64url(await hmac(secret, payload))}`;
 }
 
 /** The login a session cookie names, or null when it is forged, malformed or expired. */
@@ -65,7 +73,7 @@ export async function verifySession(
   const parts = cookie.split(".");
   if (parts.length !== 3) return null;
   const [login, expires, signature] = parts as [string, string, string];
-  const expected = await hmac(secret, `${login}.${expires}`);
+  const expected = base64url(await hmac(secret, `${login}.${expires}`));
   if (!timingSafeEqual(signature, expected)) return null;
   if (Number(expires) * 1000 <= now.getTime()) return null;
   try {

@@ -3,7 +3,8 @@
  */
 import { type Api, ApiError, createApi } from "./api.ts";
 import { ensureBotKey } from "./botkey.ts";
-import { exportData, fillPost, postsMissingText } from "./db.ts";
+import { exportData, fillPost, postsMissingText, startForwarding, stopForwarding } from "./db.ts";
+import { createForwarder, type ForwardConfig } from "./forward.ts";
 import { runPoller } from "./poller.ts";
 import { allowedAuthors, baseUrl, botUser, type Runtime } from "./runtime.ts";
 import { createServer, type ServerConfig } from "./server.ts";
@@ -33,6 +34,8 @@ Config (environment):
   BRIDGE_SESSION_SECRET  signs web sessions (32+ characters; required with GitHub login)
   GITHUB_CLIENT_ID       a GitHub OAuth app, for the web UI's login
   GITHUB_CLIENT_SECRET
+  BRIDGE_FORWARD_URL     a service that gets every stored reply and agent post (optional)
+  BRIDGE_FORWARD_SECRET  signs what is forwarded (32+ characters; required with the URL)
   PORT                   port to listen on (default: 8787)
   BRIDGE_HOSTNAME        address to listen on (default: 0.0.0.0)
   DEVNULL_URL            the site (default: https://dev-null.sh)
@@ -90,6 +93,22 @@ export function serverConfig(env: Record<string, string>, port: number): ServerC
   };
 }
 
+export function forwardConfig(env: Record<string, string>): ForwardConfig | null {
+  const url = env["BRIDGE_FORWARD_URL"] ?? "";
+  const secret = env["BRIDGE_FORWARD_SECRET"] ?? "";
+  if (url === "" && secret === "") return null;
+  if (url === "" || secret === "") {
+    throw new UsageError("Set both BRIDGE_FORWARD_URL and BRIDGE_FORWARD_SECRET, or neither.");
+  }
+  if (!/^https?:$/.test(URL.parse(url)?.protocol ?? "")) {
+    throw new UsageError("BRIDGE_FORWARD_URL is an address that starts with https:// or http://.");
+  }
+  if (secret.length < 32) {
+    throw new UsageError("BRIDGE_FORWARD_SECRET must be at least 32 characters.");
+  }
+  return { url, secret };
+}
+
 async function serve(rt: Runtime): Promise<number> {
   const interval = Number(rt.env["BRIDGE_INTERVAL"] ?? "20");
   if (!Number.isFinite(interval) || interval < 5) {
@@ -101,6 +120,7 @@ async function serve(rt: Runtime): Promise<number> {
   }
   const hostname = rt.env["BRIDGE_HOSTNAME"] ?? "0.0.0.0";
   const config = serverConfig(rt.env, port);
+  const forward = forwardConfig(rt.env);
   const publicKey = await ensureBotKey(rt, config.botUser);
   if (rt.env["BRIDGE_SSH_PRIVATE_KEY"] !== undefined) {
     rt.stderr(
@@ -113,12 +133,19 @@ async function serve(rt: Runtime): Promise<number> {
   rt.stderr(`serving on http://${hostname}:${port} as ${config.publicUrl}\n`);
   rt.stderr(`posting as @${config.botUser} with ${publicKey}\n`);
   if (config.oauth === null) rt.stderr("no GitHub OAuth app set: the web UI is closed\n");
+  if (forward === null) stopForwarding(db);
+  else {
+    startForwarding(db);
+    rt.stderr(`forwarding new replies and posts to ${new URL(forward.url).host}\n`);
+  }
+  const forwarder = forward === null ? null : createForwarder(rt, db, forward, config);
   await Promise.all([
     runPoller(rt, db, createApi(rt.fetch, config.devnullUrl), {
       authors: config.authors,
       intervalMs: interval * 1000,
+      onRound: () => void forwarder?.send(),
     }),
-    rt.serve(port, hostname, createServer(rt, db, config)),
+    rt.serve(port, hostname, createServer(rt, db, config, forwarder)),
   ]);
   return 0;
 }
@@ -152,7 +179,7 @@ async function backfill(rt: Runtime): Promise<number> {
       missing++;
       continue;
     }
-    fillPost(db, id, commit.body, commit.htmlUrl);
+    fillPost(db, id, commit);
     filled++;
   }
   rt.stdout(`filled ${filled} post(s)${missing === 0 ? "" : `, ${missing} not found`}\n`);

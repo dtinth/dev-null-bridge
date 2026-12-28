@@ -3,7 +3,8 @@
  *
  * - `/api/...` is for the CLI on each machine, with a bearer token. It does what the CLI used to
  *   do against a local sqlite file: watch, read, reply (which runs the commit script here, so only
- *   the server holds the bot's SSH key), and starting a login.
+ *   the server holds the bot's SSH key), and starting a login. Another service can use it too: it
+ *   can read a whole thread, and post without ever posting twice.
  * - Everything else is the web UI, for the people in BRIDGE_AUTHORS after a GitHub login: the
  *   dashboard, the tokens (revoke one there), and approving a `devnull-bridge login`.
  */
@@ -32,12 +33,15 @@ import {
   deleteToken,
   exportData,
   findLogin,
+  findPost,
   getMeta,
   importData,
   listThreads,
   listTokens,
   NotADatabase,
+  readCommit,
   readMessages,
+  readReplies,
   recordPost,
   removeTree,
   saveRoot,
@@ -46,10 +50,11 @@ import {
 } from "./db.ts";
 import { pollerWarning } from "./poller.ts";
 import { keyOnGitHub, readBotKey } from "./botkey.ts";
+import type { Forwarder } from "./forward.ts";
 import { postCommit } from "./post.ts";
 import { resolveRef } from "./refs.ts";
 import type { Runtime } from "./runtime.ts";
-import { messageJson } from "./types.ts";
+import { type Message, messageJson, threadCommitJson } from "./types.ts";
 import {
   renderApprove,
   renderApproved,
@@ -79,6 +84,12 @@ export class HttpError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
   }
+}
+
+interface PostedReply {
+  id: string;
+  url: string;
+  createdAt: string;
 }
 
 const SESSION_COOKIE = "bridge_session";
@@ -128,6 +139,8 @@ const MAX_JSON_BYTES = 16 * 1024;
 const MAX_REPLY_BYTES = MAX_IMAGES * MAX_IMAGE_BYTES + 1024 * 1024;
 /** The largest database file an import takes. */
 const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
+/** The site's clock, the caller's and this server's may differ a little. */
+const CLOCK_SLACK_MS = 60_000;
 const DATA_LINK = { href: "/data", text: "Back to Data" };
 /** Login requests waiting for approval at once; more is someone filling the database. */
 const MAX_PENDING_LOGINS = 50;
@@ -151,6 +164,16 @@ async function limitedBody(request: Request, max: number): Promise<Uint8Array<Ar
     offset += chunk.byteLength;
   }
   return body;
+}
+
+/** When the caller first tried to post this reply; null when this is the first try. */
+function readSince(value: unknown): Date | null {
+  if (value === null) return null;
+  const since = new Date(String(value));
+  if (Number.isNaN(since.getTime())) {
+    throw new HttpError(400, "since is the time of the first try, in ISO 8601.");
+  }
+  return since;
 }
 
 async function jsonBody(request: Request): Promise<Record<string, unknown>> {
@@ -178,6 +201,8 @@ export function createServer(
   rt: Runtime,
   db: Db,
   config: ServerConfig,
+  /** Told about each new post; null when forwarding is off. */
+  forwarder: Forwarder | null = null,
 ): (request: Request) => Promise<Response> {
   const api: Api = createApi(rt.fetch, config.devnullUrl);
   const users = [...config.authors, config.botUser];
@@ -195,6 +220,9 @@ export function createServer(
       throw new HttpError(error instanceof ApiError ? 502 : 400, message);
     }
   };
+  /** Replies on their way to the site, for a caller that asks again before the first try is over. */
+  const posting = new Map<string, Promise<PostedReply>>();
+
   const getCommit = async (id: string) => {
     try {
       return await api.getCommit(id);
@@ -244,6 +272,7 @@ export function createServer(
           posting_as: config.botUser,
           messages: countMessages(db),
           poller: { heartbeat: getMeta(db, "poller_heartbeat"), warning },
+          forwarding: forwarder?.status() ?? null,
           machine: machine.label,
         });
       }
@@ -289,6 +318,21 @@ export function createServer(
         });
       }
 
+      case "GET /api/thread": {
+        const id = await resolve(url.searchParams.get("commit"));
+        const root = readCommit(db, id);
+        // Usually someone's top-level commit, which the bridge does not store.
+        const fetched = root === null ? await getCommit(id) : null;
+        if (root === null && fetched === null) {
+          throw new HttpError(404, `There is no public commit ${id}. Is it still pending review?`);
+        }
+        return Response.json({
+          commits: [root ?? { ...fetched!, postedBy: null }, ...readReplies(db, id)]
+            .map((commit) => threadCommitJson(commit, config)),
+          warning: pollerWarning(db, rt.now()),
+        });
+      }
+
       case "POST /api/reply":
         return await reply(request);
     }
@@ -318,8 +362,85 @@ export function createServer(
     }
     // The commit script needs a message: without one it would ask a terminal there is none of.
     if (text.trim() === "") throw new HttpError(400, "A reply needs text (images go with it).");
+    const since = readSince(form.get("since"));
     const parentId = await resolve(form.get("commit"));
 
+    // Looking and posting are one step, or two callers could both look before either has posted.
+    const key = JSON.stringify([parentId, text]);
+    const again = async (from: Date) =>
+      await findEarlier(parentId, name, text, from) ??
+        await postReply({ name, text, images, parentId });
+    const post = since === null
+      ? postReply({ name, text, images, parentId })
+      : posting.get(key) ?? again(since);
+    posting.set(key, post);
+    try {
+      return replyJson(await post);
+    } finally {
+      if (posting.get(key) === post) posting.delete(key);
+    }
+  }
+
+  const replyJson = (posted: PostedReply) =>
+    Response.json({
+      id: posted.id,
+      url: posted.url,
+      author: config.botUser,
+      created_at: posted.createdAt,
+    });
+
+  /**
+   * The reply a caller asked for before without hearing how it went: one recorded here, or one on
+   * the site that this server never got to record.
+   */
+  async function findEarlier(
+    parentId: string,
+    name: string,
+    text: string,
+    since: Date,
+  ): Promise<PostedReply | null> {
+    const from = new Date(since.getTime() - CLOCK_SLACK_MS);
+    const recorded = findPost(db, { parentId, body: text, since: from });
+    if (recorded !== null) {
+      const url = recorded.htmlUrl ??
+        `${config.devnullUrl}/@${config.botUser}/commits/${recorded.id}`;
+      return { id: recorded.id, url, createdAt: recorded.createdAt };
+    }
+
+    let feed: Message[];
+    try {
+      feed = await api.listCommits(config.botUser, { replies: true });
+    } catch (error) {
+      // Not knowing is no reason to post it a second time.
+      throw new HttpError(502, error instanceof Error ? error.message : String(error));
+    }
+    const plain = (body: string) => body.replaceAll("\r\n", "\n").trim();
+    const found = feed.find((commit) =>
+      commit.author === config.botUser && commit.parentId === parentId &&
+      plain(commit.body) === plain(text) && Date.parse(commit.createdAt) >= from.getTime()
+    );
+    if (found === undefined) return null;
+    recordPost(db, {
+      id: found.id,
+      parentId,
+      subscriber: name,
+      createdAt: found.createdAt,
+      body: text,
+      htmlUrl: found.htmlUrl,
+      images: found.images,
+    });
+    void forwarder?.send();
+    return { id: found.id, url: found.htmlUrl, createdAt: found.createdAt };
+  }
+
+  async function postReply(
+    { name, text, images, parentId }: {
+      name: string;
+      text: string;
+      images: File[];
+      parentId: string;
+    },
+  ): Promise<PostedReply> {
     // The commit script reads images from disk; they only live while it runs.
     const dir = await rt.makeTempDir();
     try {
@@ -331,15 +452,19 @@ export function createServer(
       }
       // The full id, not the short hash: dev-null.sh refuses a hash more than one commit ends with.
       const posted = await postCommit(rt, { replyTo: parentId, images: paths, text });
+      const createdAt = rt.now().toISOString();
       recordPost(db, {
         id: posted.id,
         parentId,
         subscriber: name,
-        createdAt: rt.now().toISOString(),
+        createdAt,
         body: text,
         htmlUrl: posted.url,
+        // The site names the images, and the script does not say how.
+        ...(images.length === 0 ? { images: [] } : {}),
       });
-      return Response.json({ id: posted.id, url: posted.url });
+      void forwarder?.send();
+      return { ...posted, createdAt };
     } finally {
       await rt.removeDir(dir);
     }

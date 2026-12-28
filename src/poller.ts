@@ -45,6 +45,8 @@ export async function pollOnce(
 export interface PollerOptions {
   authors: string[];
   intervalMs: number;
+  /** Called after each round, also a failed one. */
+  onRound?: () => void;
   /** Checked before each round; tests use it to stop after a few. */
   shouldStop?: () => boolean;
 }
@@ -70,6 +72,7 @@ export async function runPoller(
         }\n`,
       );
     }
+    options.onRound?.();
     await rt.sleep(options.intervalMs);
   }
 }

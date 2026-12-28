@@ -1,8 +1,8 @@
 import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
-import { runCli, serverConfig } from "./cli.ts";
-import { readTree, recordPost } from "./db.ts";
+import { forwardConfig, runCli, serverConfig } from "./cli.ts";
+import { countOutgoing, ingest, readTree, recordPost } from "./db.ts";
 import { commitJson, FAKE_PUBLIC_KEY, fakeRuntime } from "./fake_runtime.ts";
-import { uuid } from "./test_util.ts";
+import { message, uuid } from "./test_util.ts";
 
 const API = "https://dev-null.sh/api/v1/commits";
 const ROOT = uuid(1);
@@ -163,4 +163,54 @@ Deno.test("backfill waits and tries again when the site rate-limits it", async (
   assertEquals(rt.out.join(""), "filled 1 post(s)\n");
   assertStringIncludes(rt.err.join(""), "rate limited");
   assertEquals(rt.now().getTime() - started >= 60_000, true);
+});
+
+Deno.test("forwarding needs an address and a long secret, or neither", () => {
+  const url = "https://hub.example/events";
+  assertEquals(forwardConfig({}), null);
+  assertEquals(forwardConfig({ BRIDGE_FORWARD_URL: url, BRIDGE_FORWARD_SECRET: SECRET }), {
+    url,
+    secret: SECRET,
+  });
+  assertThrows(() => forwardConfig({ BRIDGE_FORWARD_URL: url }), Error, "or neither");
+  assertThrows(() => forwardConfig({ BRIDGE_FORWARD_SECRET: SECRET }), Error, "or neither");
+  assertThrows(
+    () => forwardConfig({ BRIDGE_FORWARD_URL: url, BRIDGE_FORWARD_SECRET: "short" }),
+    Error,
+    "32 characters",
+  );
+  for (const bad of ["hub.example/events", "ftp://hub.example"]) {
+    assertThrows(
+      () => forwardConfig({ BRIDGE_FORWARD_URL: bad, BRIDGE_FORWARD_SECRET: SECRET }),
+      Error,
+      "starts with https://",
+    );
+  }
+});
+
+Deno.test("serve forwards what a poll finds, and stops when the settings are gone", async () => {
+  const feed = "https://dev-null.sh/api/v1/users/dtinth/commits?replies=1";
+  const url = "https://hub.example/events";
+  const rt = fakeRuntime({
+    env: { BRIDGE_FORWARD_URL: url, BRIDGE_FORWARD_SECRET: SECRET },
+    routes: { [feed]: { data: [commitJson(uuid(3), ROOT)] }, [url]: {} },
+  });
+  // The round after the poll is over before the poller wakes up again.
+  let rounds = 0;
+  rt.sleep = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    if (++rounds % 2 === 0) throw new Error("stop");
+  };
+
+  await runCli(["serve"], rt);
+
+  assertEquals(rt.fetched.filter((u) => u === url).length, 1);
+  assertEquals(countOutgoing(rt.openDb()), 0);
+  assertStringIncludes(rt.err.join(""), "forwarding new replies and posts to hub.example\n");
+  assertEquals(rt.err.join("").includes(SECRET), false);
+
+  rt.env = {};
+  await runCli(["serve"], rt);
+  ingest(rt.openDb(), [message(uuid(4), ROOT)]);
+  assertEquals(countOutgoing(rt.openDb()), 0);
 });
